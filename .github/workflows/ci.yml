@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang (Blood links with Clang 16+)
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Install the pinned Blood toolchain
+        run: |
+          ver=$(sed -n 's/.*toolchain: *"\([^"]*\)".*/\1/p' workspace.blood package.blood 2>/dev/null | head -n 1)
+          test -n "$ver"
+          echo "Blood $ver"
+          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/v$ver/tools/install/install.sh"
+          sh install.sh --version "$ver"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check generated data is up to date
+        run: python3 tools/gen_data.py --check
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Build
+        run: blood build currency.cli.main -o ./currency-bin
+
+      - name: CLI smoke test
+        run: sh tools/smoke.sh ./currency-bin
