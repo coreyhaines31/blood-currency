@@ -1,0 +1,10 @@
+Package {
+    name: "currency.cli"
+    version: "0.1.0"
+    entry: "currency.cli.main"
+    caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "currency" }
+        Dep { name: "decimal", source: .Blood }
+    ]
+}
