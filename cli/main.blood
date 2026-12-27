@@ -1,0 +1,310 @@
+/// The `currency` command: look up, round, convert and format amounts.
+namespace currency.cli
+
+/// What a command printed and the exit status: 0 success, 1 bad input, 2 bad usage.
+pub struct Outcome {
+    pub status: u8
+    pub out: str
+    pub err: str
+}
+
+priv const USAGE: str = """
+    Usage: currency <command> [arguments] [options]
+
+    Commands:
+      info CODE                    Show a currency: code, numeric code, name, minor units
+      list [--kind KIND]           List every currency (KIND: circulating, fund, metal, special)
+      round AMOUNT CODE            Round AMOUNT to the currency's minor units
+      to-minor AMOUNT CODE         Convert AMOUNT to an integer count of minor units
+      from-minor INTEGER CODE      Convert a count of minor units back to an amount
+      format AMOUNT CODE           Format AMOUNT for a locale
+      locales                      List the supported locales
+      help                         Show this help
+
+    Options:
+      --json                       Print JSON instead of text
+      --locale TAG                 format: en-US (default), de-DE, fr-FR, ja-JP, en-IN
+      --code                       format: show the code (USD) instead of the symbol ($)
+      --mode MODE                  round, format, to-minor: half-away-from-zero (default for
+                                   round and format), half-even, half-toward-zero,
+                                   away-from-zero, toward-zero, ceiling, floor. to-minor
+                                   fails on extra decimal places unless a mode is given.
+      -h, --help                   Show this help
+
+    AMOUNT is a plain decimal such as 12.34 or -0.5 (no grouping, no exponent).
+    Exit status: 0 on success, 1 on bad input such as an unknown code, 2 on bad usage.
+
+    Examples:
+      currency info JPY
+      currency round 12.345 USD
+      currency format 1234.5 EUR --locale de-DE
+      currency format 1234567.89 INR --locale en-IN
+      currency list --json
+    """
+
+/// Parsed flags and operands.
+priv struct Args {
+    operands: Vec<str>
+    json: bool
+    help: bool
+    show_code: bool
+    locale: Option<str>
+    mode: Option<str>
+    kind: Option<str>
+}
+
+priv fn ok(out: str) -> Outcome {
+    Outcome { status: 0, out: out.clone(), err: "" }
+}
+
+priv fn bad_input(msg: str) -> Outcome {
+    Outcome { status: 1, out: "", err: "currency: $msg\n" }
+}
+
+priv fn bad_usage(msg: str) -> Outcome {
+    Outcome { status: 2, out: "", err: "currency: $msg\nRun `currency --help` for usage.\n" }
+}
+
+/// A JSON string literal for `s`.
+priv fn js(s: str) -> str {
+    std.json.encode(s.clone())
+}
+
+/// Splits argv into operands and flags. Fails with the usage error text.
+priv fn parse_args(argv: Vec<str>) -> Result<Args, str> {
+    let a = Args { operands: [], json: false, help: false, show_code: false, locale: .None, mode: .None, kind: .None }
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        if arg == "--json" {
+            a.json = true
+        } else if arg == "-h" || arg == "--help" {
+            a.help = true
+        } else if arg == "--code" {
+            a.show_code = true
+        } else if arg == "--locale" || arg == "--mode" || arg == "--kind" {
+            if i + 1 >= argv.len() {
+                return .Err("$arg needs a value")
+            }
+            let value = argv[i + 1].clone()
+            if arg == "--locale" { a.locale = .Some(value) } else if arg == "--mode" { a.mode = .Some(value) } else { a.kind = .Some(value) }
+            i += 1
+        } else if arg.starts_with("--locale=") {
+            a.locale = .Some(arg.replace("--locale=", ""))
+        } else if arg.starts_with("--mode=") {
+            a.mode = .Some(arg.replace("--mode=", ""))
+        } else if arg.starts_with("--kind=") {
+            a.kind = .Some(arg.replace("--kind=", ""))
+        } else if arg.starts_with("-") && arg.len() > 1 && !is_number_start(arg) {
+            return .Err("unknown option $arg")
+        } else {
+            a.operands.push(arg)
+        }
+        i += 1
+    }
+    .Ok(a)
+}
+
+/// Whether an argument that starts with `-` is a negative number such as -12.5.
+priv fn is_number_start(arg: str) -> bool {
+    let b = arg.byte(1)
+    (b >= '0' && b <= '9') || b == '.'
+}
+
+/// Runs the command line `argv` (without the program name) and returns what to print.
+pub fn run(argv: Vec<str>) -> Outcome {
+    let parsed = parse_args(argv)
+    let a = match move parsed {
+        .Ok(a) => a,
+        .Err(msg) => return bad_usage(msg),
+    }
+    if a.help || a.operands.is_empty() {
+        if a.operands.is_empty() && !a.help {
+            return Outcome { status: 2, out: "", err: USAGE }
+        }
+        return ok(USAGE)
+    }
+    let cmd = a.operands[0].clone()
+    let n = a.operands.len() - 1
+    match cmd {
+        "help" => ok(USAGE),
+        "info" => if n == 1 { info(a) } else { bad_usage("info takes one CODE") },
+        "list" => if n == 0 { list(a) } else { bad_usage("list takes no arguments") },
+        "locales" => if n == 0 { locales(a) } else { bad_usage("locales takes no arguments") },
+        "round" => if n == 2 { round(a) } else { bad_usage("round takes AMOUNT CODE") },
+        "to-minor" => if n == 2 { to_minor(a) } else { bad_usage("to-minor takes AMOUNT CODE") },
+        "from-minor" => if n == 2 { from_minor(a) } else { bad_usage("from-minor takes INTEGER CODE") },
+        "format" => if n == 2 { format(a) } else { bad_usage("format takes AMOUNT CODE") },
+        _ => bad_usage("unknown command $cmd"),
+    }
+}
+
+priv fn minor_text(c: currency.Currency) -> str {
+    if c.minor_units is .Some(d) { "$d" } else { "none" }
+}
+
+priv fn minor_json(c: currency.Currency) -> str {
+    if c.minor_units is .Some(d) { "$d" } else { "null" }
+}
+
+priv fn currency_json(c: currency.Currency) -> str {
+    "{\"code\":${js(c.code)},\"numeric\":${js(c.numeric)},\"name\":${js(c.name)},\"minor_units\":${minor_json(c)},\"kind\":${js(c.kind.name())}}"
+}
+
+priv fn find_or_fail(code: str) -> Result<currency.Currency, Outcome> {
+    match currency.find(code) {
+        .Some(c) => .Ok(c),
+        .None => .Err(bad_input("unknown currency code $code")),
+    }
+}
+
+priv fn mode_of(a: Args) -> Result<decimal.Rounding, Outcome> {
+    let Option.Some(name) = a.mode.clone() else { return .Ok(currency.default_rounding()) }
+    let r = try { currency.parse_rounding(name)? } catch {
+        currency.UnknownRounding { name } => return .Err(bad_usage("unknown rounding mode $name")),
+    }
+    .Ok(r)
+}
+
+priv fn amount_of(s: str) -> Result<decimal.Decimal, Outcome> {
+    let d = try { currency.parse_amount(s)? } catch {
+        currency.InvalidAmount { input, reason } => return .Err(bad_input("invalid amount \"$input\": $reason")),
+    }
+    .Ok(d)
+}
+
+priv fn info(a: Args) -> Outcome {
+    let c = match move find_or_fail(a.operands[1]) {
+        .Ok(c) => c,
+        .Err(o) => return o,
+    }
+    if a.json {
+        return ok("${currency_json(c)}\n")
+    }
+    ok("code: ${c.code}\nnumeric: ${c.numeric}\nname: ${c.name}\nminor units: ${minor_text(c)}\nkind: ${c.kind.name()}\n")
+}
+
+priv fn list(a: Args) -> Outcome {
+    let kind = a.kind.clone() ?? ""
+    if !kind.is_empty() && kind != "circulating" && kind != "fund" && kind != "metal" && kind != "special" {
+        return bad_usage("unknown kind $kind")
+    }
+    let out: str = if a.json { "[" } else { "" }
+    let first = true
+    for c in currency.all() {
+        if !kind.is_empty() && c.kind.name() != kind {
+            continue
+        }
+        if a.json {
+            if !first { out.push(",") }
+            out.push(currency_json(c))
+        } else {
+            out.push("${c.code}\t${c.numeric}\t${minor_text(c)}\t${c.name}\n")
+        }
+        first = false
+    }
+    if a.json {
+        out.push("]\n")
+    }
+    ok(out)
+}
+
+priv fn locales(a: Args) -> Outcome {
+    let out: str = if a.json { "[" } else { "" }
+    let first = true
+    for tag in currency.locale_tags() {
+        if a.json {
+            if !first { out.push(",") }
+            out.push(js(tag))
+        } else {
+            out.push("$tag\n")
+        }
+        first = false
+    }
+    if a.json {
+        out.push("]\n")
+    }
+    ok(out)
+}
+
+priv fn round(a: Args) -> Outcome {
+    let amount = match move amount_of(a.operands[1]) { .Ok(d) => d, .Err(o) => return o }
+    let c = match move find_or_fail(a.operands[2]) { .Ok(c) => c, .Err(o) => return o }
+    let mode = match move mode_of(a) { .Ok(m) => m, .Err(o) => return o }
+    let r = try { currency.round_with(amount, c, mode)? } catch {
+        currency.NoMinorUnits { code } => return bad_input("$code has no minor units"),
+        std.Overflow { .. } => return bad_input("amount is out of range"),
+    }
+    let text = r.to_str()
+    if a.json {
+        return ok("{\"amount\":${js(text)},\"code\":${js(c.code)},\"minor_units\":${minor_json(c)},\"mode\":${js(currency.rounding_name(mode))}}\n")
+    }
+    ok("$text\n")
+}
+
+priv fn to_minor(a: Args) -> Outcome {
+    let amount = match move amount_of(a.operands[1]) { .Ok(d) => d, .Err(o) => return o }
+    let c = match move find_or_fail(a.operands[2]) { .Ok(c) => c, .Err(o) => return o }
+    let mode = match move mode_of(a) { .Ok(m) => m, .Err(o) => return o }
+    let n = try {
+        if a.mode.is_some() { currency.to_minor_rounded(amount, c, mode)? } else { currency.to_minor(amount, c)? }
+    } catch {
+        currency.NoMinorUnits { code } => return bad_input("$code has no minor units"),
+        currency.InexactAmount { code, minor_units } => return bad_input("$code has $minor_units minor digits; pass --mode to round"),
+        std.Overflow { .. } => return bad_input("amount is out of range"),
+    }
+    if a.json {
+        return ok("{\"minor\":$n,\"code\":${js(c.code)},\"minor_units\":${minor_json(c)}}\n")
+    }
+    ok("$n\n")
+}
+
+priv fn from_minor(a: Args) -> Outcome {
+    let raw = a.operands[1].clone()
+    let n = try { std.num.parse_i64(raw)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return bad_input("invalid integer \"$raw\""),
+    }
+    let c = match move find_or_fail(a.operands[2]) { .Ok(c) => c, .Err(o) => return o }
+    let d = try { currency.from_minor(n, c)? } catch {
+        currency.NoMinorUnits { code } => return bad_input("$code has no minor units"),
+    }
+    let text = d.to_str()
+    if a.json {
+        return ok("{\"amount\":${js(text)},\"code\":${js(c.code)},\"minor\":$n}\n")
+    }
+    ok("$text\n")
+}
+
+priv fn format(a: Args) -> Outcome {
+    let amount = match move amount_of(a.operands[1]) { .Ok(d) => d, .Err(o) => return o }
+    let c = match move find_or_fail(a.operands[2]) { .Ok(c) => c, .Err(o) => return o }
+    let mode = match move mode_of(a) { .Ok(m) => m, .Err(o) => return o }
+    let tag = a.locale.clone() ?? "en-US"
+    let locale = try { currency.parse_locale(tag)? } catch {
+        currency.UnknownLocale { tag } => return bad_usage("unsupported locale $tag (supported: en-US, de-DE, fr-FR, ja-JP, en-IN)"),
+    }
+    let display: currency.Display = if a.show_code { .Code } else { .Symbol }
+    let text = try { currency.format_with(amount, c, currency.FormatOptions { locale, display, rounding: mode })? } catch {
+        std.Overflow { .. } => return bad_input("amount is out of range"),
+    }
+    if a.json {
+        return ok("{\"formatted\":${js(text)},\"code\":${js(c.code)},\"locale\":${js(locale.tag())}}\n")
+    }
+    ok("$text\n")
+}
+
+/// The program entry.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let o = run(std.os.args())
+    try {
+        if !o.out.is_empty() {
+            std.sys.Stdio.write_out(o.out)?
+        }
+        if !o.err.is_empty() {
+            std.sys.Stdio.eprintln(o.err.trim())
+        }
+        o.status
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
