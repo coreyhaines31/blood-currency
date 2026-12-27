@@ -1,0 +1,81 @@
+namespace currency
+
+priv fn fmt(s: str, code: str, tag: str) -> str {
+    try { format(parse_amount(s)?, lookup(code)?, parse_locale(tag)?)? } catch { InvalidAmount { .. } | UnknownCurrency { .. } | UnknownLocale { .. } | std.Overflow { .. } => "error" }
+}
+
+priv fn fmt_code(s: str, code: str, tag: str) -> str {
+    try {
+        let opts = FormatOptions { locale: parse_locale(tag)?, display: .Code }
+        format_with(parse_amount(s)?, lookup(code)?, opts)?
+    } catch { InvalidAmount { .. } | UnknownCurrency { .. } | UnknownLocale { .. } | std.Overflow { .. } => "error" }
+}
+
+test "en-US places the symbol first with comma groups" {
+    assert fmt("1234.5", "USD", "en-US") == "$1,234.50"
+    assert fmt("-1234.5", "USD", "en-US") == "-$1,234.50"
+    assert fmt("0", "USD", "en-US") == "$0.00"
+    assert fmt("999.995", "USD", "en-US") == "$1,000.00"
+    assert fmt("1234567.891", "EUR", "en-US") == "€1,234,567.89"
+    assert fmt("1234.5", "JPY", "en-US") == "¥1,235"
+    assert fmt("1234.5", "CHF", "en-US") == "CHF 1,234.50"
+    assert fmt("1234.5", "CAD", "en-US") == "CA$1,234.50"
+    assert fmt("1.2345", "BHD", "en-US") == "BHD 1.235"
+}
+
+test "de-DE puts the symbol after with dot groups" {
+    assert fmt("1234.5", "EUR", "de-DE") == "1.234,50 €"
+    assert fmt("-1234567.89", "EUR", "de-DE") == "-1.234.567,89 €"
+    assert fmt("12", "USD", "de-DE") == "12,00 $$"
+    assert fmt("1500", "JPY", "de-DE") == "1.500 ¥"
+}
+
+test "fr-FR uses narrow no-break space groups" {
+    assert fmt("1234.5", "EUR", "fr-FR") == "1 234,50 €"
+    assert fmt("1234567.89", "USD", "fr-FR") == "1 234 567,89 $$US"
+    assert fmt("999", "EUR", "fr-FR") == "999,00 €"
+}
+
+test "ja-JP formats yen with no decimals" {
+    assert fmt("1234.5", "JPY", "ja-JP") == "￥1,235"
+    assert fmt("-1234567", "JPY", "ja-JP") == "-￥1,234,567"
+    assert fmt("1234.5", "USD", "ja-JP") == "$$1,234.50"
+}
+
+test "en-IN uses Indian grouping" {
+    assert fmt("1234567.89", "INR", "en-IN") == "₹12,34,567.89"
+    assert fmt("123456789", "INR", "en-IN") == "₹12,34,56,789.00"
+    assert fmt("1234", "INR", "en-IN") == "₹1,234.00"
+    assert fmt("123", "INR", "en-IN") == "₹123.00"
+    assert fmt("12345", "INR", "en-IN") == "₹12,345.00"
+    assert fmt("-100000", "INR", "en-IN") == "-₹1,00,000.00"
+    assert fmt("1234.5", "JPY", "en-IN") == "JP¥1,235"
+}
+
+test "code display" {
+    assert fmt_code("1234.5", "USD", "en-US") == "USD 1,234.50"
+    assert fmt_code("1234.5", "EUR", "de-DE") == "1.234,50 EUR"
+    assert fmt_code("1234567.89", "INR", "en-IN") == "INR 12,34,567.89"
+}
+
+test "codes without minor units keep their scale" {
+    assert fmt("1234.5", "XAU", "en-US") == "XAU 1,234.5"
+    assert fmt("2", "XAU", "de-DE") == "2 XAU"
+}
+
+test "locale tags parse" {
+    assert parse_locale("EN_us")? == .EnUs
+    assert parse_locale("de")? == .DeDe
+    for tag in locale_tags() {
+        assert parse_locale(tag)?.tag() == tag
+    }
+    let got = try { parse_locale("pt-BR")?.tag() } catch { UnknownLocale { tag } => "unknown $tag" }
+    assert got == "unknown pt-BR"
+    assert fmt("1", "USD", "xx") == "error"
+}
+
+test "symbols fall back to the code" {
+    assert symbol(lookup("USD")?, .EnUs) == "$$"
+    assert symbol(lookup("KWD")?, .EnUs) == "KWD"
+    assert symbol(lookup("JPY")?, .JaJp) == "￥"
+}

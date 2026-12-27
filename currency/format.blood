@@ -1,0 +1,182 @@
+/// Locale formatting of amounts, from a small built-in table of CLDR 49.1 patterns.
+namespace currency
+
+/// A supported formatting locale.
+@derive(Copy, Eq, Show)
+pub enum Locale {
+    /// `¤#,##0.00`: $1,234.50
+    EnUs
+    /// `#,##0.00 ¤`, `.` groups and `,` decimals: 1.234,50 €
+    DeDe
+    /// `#,##0.00 ¤`, narrow no-break space groups and `,` decimals: 1 234,50 €
+    FrFr
+    /// `¤#,##0.00`: ￥1,235
+    JaJp
+    /// `¤#,##,##0.00`, Indian grouping: ₹12,34,567.89
+    EnIn
+}
+
+/// Whether to show the currency's symbol ($, €) or its code (USD, EUR).
+@derive(Copy, Eq, Show)
+pub enum Display {
+    Symbol
+    Code
+}
+
+/// How `format_with` lays out an amount.
+@derive(Copy)
+pub struct FormatOptions {
+    pub locale: Locale
+    pub display: Display = .Symbol
+    pub rounding: decimal.Rounding = .HalfAwayFromZero
+}
+
+/// No supported locale has this tag.
+@derive(Eq, Show)
+pub struct UnknownLocale {
+    pub tag: str
+}
+
+/// U+00A0 NO-BREAK SPACE, between the number and a symbol or code.
+priv const NBSP: str = " "
+/// U+202F NARROW NO-BREAK SPACE, the fr-FR group separator.
+priv const NNBSP: str = " "
+
+/// Every supported locale tag, in canonical spelling.
+pub fn locale_tags() -> Vec<str> {
+    ["en-US", "de-DE", "fr-FR", "ja-JP", "en-IN"]
+}
+
+/// The canonical BCP 47 tag of a locale, such as "de-DE".
+pub fn Locale.tag(l: Locale) -> str {
+    match l {
+        .EnUs => "en-US",
+        .DeDe => "de-DE",
+        .FrFr => "fr-FR",
+        .JaJp => "ja-JP",
+        .EnIn => "en-IN",
+    }
+}
+
+/// A locale by tag, ignoring ASCII case and accepting `_` for `-`: "en-US", "de_de".
+/// The bare languages "en", "de", "fr" and "ja" mean en-US, de-DE, fr-FR and ja-JP.
+pub fn parse_locale(tag: str) -> Locale fails { UnknownLocale } {
+    match std.text.ascii_lower_str(tag.replace("_", "-")) {
+        "en-us" | "en" => .EnUs,
+        "de-de" | "de" => .DeDe,
+        "fr-fr" | "fr" => .FrFr,
+        "ja-jp" | "ja" => .JaJp,
+        "en-in" => .EnIn,
+        _ => fail UnknownLocale { tag: tag.clone() },
+    }
+}
+
+/// The locale's symbol for a currency (CLDR), or the code when CLDR has none.
+pub fn symbol(c: Currency, l: Locale) -> str {
+    let found = match l {
+        .EnUs => symbol_en_us(c.code),
+        .DeDe => symbol_de_de(c.code),
+        .FrFr => symbol_fr_fr(c.code),
+        .JaJp => symbol_ja_jp(c.code),
+        .EnIn => symbol_en_in(c.code),
+    }
+    found ?? c.code.clone()
+}
+
+/// Formats an amount for a locale with the currency symbol, rounding half away from zero
+/// to the currency's minor units: `format(1234.5, EUR, .DeDe)` is "1.234,50 €".
+pub fn format(amount: decimal.Decimal, c: Currency, l: Locale) -> str fails { std.Overflow } {
+    format_with(amount, c, FormatOptions { locale: l })?
+}
+
+/// Formats an amount with explicit options. The amount is rounded to the currency's minor
+/// units with `opts.rounding`; a code without minor units (XAU, XXX) keeps the amount's
+/// own decimal places.
+pub fn format_with(amount: decimal.Decimal, c: Currency, opts: FormatOptions) -> str fails { std.Overflow } {
+    let value = if c.minor_units is .Some(_) {
+        try { round_with(amount, c, opts.rounding)? } catch {
+            NoMinorUnits { .. } => amount,
+            std.Overflow { .. } => fail std.Overflow {},
+        }
+    } else {
+        amount
+    }
+    let mark = match opts.display {
+        .Symbol => symbol(c, opts.locale),
+        .Code => c.code.clone(),
+    }
+    let number = format_number(value, opts.locale)
+    let negative = value.is_negative()
+    let out: str = ""
+    if negative {
+        out.push("-")
+    }
+    match opts.locale {
+        .DeDe | .FrFr => {
+            out.push(number)
+            out.push(NBSP)
+            out.push(mark)
+        },
+        .EnUs | .JaJp | .EnIn => {
+            out.push(mark)
+            if needs_space(mark) {
+                out.push(NBSP)
+            }
+            out.push(number)
+        },
+    }
+    out
+}
+
+/// The unsigned number with the locale's group and decimal separators: "1.234,50".
+pub fn format_number(value: decimal.Decimal, l: Locale) -> str {
+    let text = value.abs().to_str()
+    let dot = text.find(".") ?? text.len()
+    let int_part: view str = text[..dot]
+    let (group, point) = match l {
+        .EnUs | .JaJp | .EnIn => (",", "."),
+        .DeDe => (".", ","),
+        .FrFr => (NNBSP, ","),
+    }
+    let indian = l == .EnIn
+    let n = int_part.len()
+    let out: str = ""
+    for i in 0..n {
+        let left = n - i
+        if i > 0 && is_group_break(left, indian) {
+            out.push(group)
+        }
+        let digit: view str = int_part[i..i + 1]
+        out.push(digit)
+    }
+    if dot < text.len() {
+        out.push(point)
+        let frac: view str = text[dot + 1..]
+        out.push(frac)
+    }
+    out
+}
+
+/// Whether a group separator goes before the digit with `left` digits left to write.
+/// Western grouping puts one every 3 digits; Indian grouping puts one before the last 3
+/// digits and then every 2.
+priv fn is_group_break(left: u64, indian: bool) -> bool {
+    if left < 3 {
+        return false
+    }
+    if left == 3 {
+        return true
+    }
+    if indian { (left - 3) % 2 == 0 } else { left % 3 == 0 }
+}
+
+/// Whether a prefix mark needs a no-break space before the digits (CLDR currencySpacing):
+/// a mark ending in an ASCII letter or punctuation does ("CHF 12.00", "Cg. 12.00"), one
+/// ending in `$` or a non-ASCII currency sign does not ("$12.00", "CA$12.00", "₹12.00").
+priv fn needs_space(mark: str) -> bool {
+    if mark.is_empty() {
+        return false
+    }
+    let b = mark.byte(mark.len() - 1)
+    b < 128 && b != '$'
+}
