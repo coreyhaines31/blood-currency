@@ -1,0 +1,142 @@
+namespace currency
+
+priv fn usd() -> Currency {
+    find("USD") ?? Currency { code: "", numeric: "", name: "", minor_units: .None, kind: .Special }
+}
+
+priv fn cur(code: str) -> Currency {
+    find(code) ?? Currency { code: "", numeric: "", name: "", minor_units: .None, kind: .Special }
+}
+
+priv fn rounded(s: str, code: str, mode: decimal.Rounding) -> str {
+    try { round_with(parse_amount(s)?, cur(code), mode)?.to_str() } catch {
+        InvalidAmount { .. } | NoMinorUnits { .. } | std.Overflow { .. } => "error",
+    }
+}
+
+priv fn bad(s: str) -> bool {
+    try { parse_amount(s)?; false } catch { InvalidAmount { .. } => true }
+}
+
+test "parse keeps plain decimals" {
+    assert parse_amount("12")?.to_str() == "12"
+    assert parse_amount("1.50")?.to_str() == "1.50"
+    assert parse_amount("-0.5")?.to_str() == "-0.5"
+    assert parse_amount("+7.25")?.to_str() == "7.25"
+    assert parse_amount("0012.3")?.to_str() == "12.3"
+}
+
+test "parse rejects malformed amounts" {
+    assert bad("")
+    assert bad("-")
+    assert bad("abc")
+    assert bad("1.")
+    assert bad(".5")
+    assert bad("1.2.3")
+    assert bad("1,000")
+    assert bad(" 1")
+    assert bad("1e5")
+    assert bad("--1")
+    assert bad("1-")
+    assert bad("NaN")
+    assert bad("0.12345678901234567890123456789")
+    assert bad("99999999999999999999999999999999")
+}
+
+test "default rounding is half away from zero" {
+    let mode = default_rounding()
+    assert rounded("12.345", "USD", mode) == "12.35"
+    assert rounded("-12.345", "USD", mode) == "-12.35"
+    assert rounded("12.344", "USD", mode) == "12.34"
+    assert rounded("12.3", "USD", mode) == "12.30"
+    assert rounded("0.5", "JPY", mode) == "1"
+    assert rounded("-0.5", "JPY", mode) == "-1"
+    assert rounded("1.2345", "BHD", mode) == "1.235"
+    assert rounded("1.00005", "CLF", mode) == "1.0001"
+    assert round(parse_amount("2.675")?, usd())?.to_str() == "2.68"
+}
+
+test "half even rounds ties to the even digit" {
+    assert rounded("12.345", "USD", .HalfEven) == "12.34"
+    assert rounded("12.355", "USD", .HalfEven) == "12.36"
+    assert rounded("-12.345", "USD", .HalfEven) == "-12.34"
+    assert rounded("2.5", "JPY", .HalfEven) == "2"
+    assert rounded("3.5", "JPY", .HalfEven) == "4"
+    assert rounded("12.3451", "USD", .HalfEven) == "12.35"
+}
+
+test "other rounding modes" {
+    assert rounded("12.345", "USD", .HalfTowardZero) == "12.34"
+    assert rounded("-12.345", "USD", .HalfTowardZero) == "-12.34"
+    assert rounded("12.341", "USD", .Ceiling) == "12.35"
+    assert rounded("-12.349", "USD", .Ceiling) == "-12.34"
+    assert rounded("12.349", "USD", .Floor) == "12.34"
+    assert rounded("-12.341", "USD", .Floor) == "-12.35"
+    assert rounded("12.349", "USD", .TowardZero) == "12.34"
+    assert rounded("-12.349", "USD", .TowardZero) == "-12.34"
+    assert rounded("12.341", "USD", .AwayFromZero) == "12.35"
+    assert rounded("-12.341", "USD", .AwayFromZero) == "-12.35"
+}
+
+test "rounding a code without minor units fails" {
+    assert rounded("1.5", "XAU", default_rounding()) == "error"
+}
+
+test "rounding names parse" {
+    assert parse_rounding("half-even")? == .HalfEven
+    assert parse_rounding("BANKERS")? == .HalfEven
+    assert parse_rounding("half-up")? == .HalfAwayFromZero
+    assert parse_rounding("floor")? == .Floor
+    for name in rounding_names() {
+        assert rounding_name(parse_rounding(name)?) == name
+    }
+    let got = try { rounding_name(parse_rounding("sideways")?) } catch { UnknownRounding { name } => "bad $name" }
+    assert got == "bad sideways"
+}
+
+test "minor unit conversion" {
+    assert to_minor(parse_amount("12.34")?, usd())? == 1234
+    assert to_minor(parse_amount("12.3")?, usd())? == 1230
+    assert to_minor(parse_amount("-0.07")?, usd())? == -7
+    assert to_minor(parse_amount("1500")?, cur("JPY"))? == 1500
+    assert to_minor(parse_amount("1.234")?, cur("BHD"))? == 1234
+    assert to_minor(parse_amount("1")?, cur("CLF"))? == 10000
+    assert from_minor(1234, usd())?.to_str() == "12.34"
+    assert from_minor(-5, usd())?.to_str() == "-0.05"
+    assert from_minor(1500, cur("JPY"))?.to_str() == "1500"
+    assert from_minor(1234, cur("BHD"))?.to_str() == "1.234"
+}
+
+test "minor unit conversion round trips" {
+    let xs: Vec<i64> = [0, 1, -1, 99, -100, 1234, 1000000, std.i64.MAX, std.i64.MIN]
+    for code in ["USD", "JPY", "BHD", "CLF"] {
+        let c = cur(code)
+        for n in xs {
+            assert to_minor(from_minor(n, c)?, c)? == n
+        }
+    }
+    for s in ["12.34", "-12.34", "0.00", "1500.00"] {
+        let d = parse_amount(s)?
+        assert from_minor(to_minor(d, usd())?, usd())?.to_str() == s
+    }
+}
+
+test "inexact minor conversion fails unless rounded" {
+    let got = try { to_minor(parse_amount("12.345")?, usd())? } catch {
+        InexactAmount { minor_units, .. } => minor_units.to_i64() * -1,
+        InvalidAmount { .. } | NoMinorUnits { .. } | std.Overflow { .. } => 0,
+    }
+    assert got == -2
+    assert to_minor_rounded(parse_amount("12.345")?, usd(), .HalfEven)? == 1234
+    assert to_minor_rounded(parse_amount("12.345")?, usd(), default_rounding())? == 1235
+    assert to_minor(parse_amount("12.340")?, usd())? == 1234
+}
+
+test "minor conversion overflow fails" {
+    let got = try { to_minor(parse_amount("92233720368547758.08")?, usd())?; false } catch {
+        std.Overflow { .. } => true,
+        InvalidAmount { .. } | NoMinorUnits { .. } | InexactAmount { .. } => false,
+    }
+    assert got
+    assert to_minor(parse_amount("-92233720368547758.08")?, usd())? == std.i64.MIN
+}

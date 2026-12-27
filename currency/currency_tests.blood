@@ -1,0 +1,70 @@
+namespace currency
+
+priv fn digits(code: str) -> u8 {
+    minor_units(code) ?? 99
+}
+
+test "minor units for common currencies" {
+    assert digits("USD") == 2
+    assert digits("EUR") == 2
+    assert digits("JPY") == 0
+    assert digits("KRW") == 0
+    assert digits("BHD") == 3
+    assert digits("KWD") == 3
+    assert digits("TND") == 3
+    assert digits("CLF") == 4
+    assert digits("UYW") == 4
+    assert digits("IQD") == 3
+    assert digits("HUF") == 2
+}
+
+test "lookup ignores ascii case" {
+    let a = lookup("usd")?
+    let b = lookup("UsD")?
+    assert a.code == "USD"
+    assert b.code == "USD"
+    assert a.numeric == "840"
+    assert a.name == "US Dollar"
+    assert a.kind == .Circulating
+}
+
+test "unknown codes are rejected" {
+    assert find("ZZZ").is_none()
+    assert find("").is_none()
+    assert find("US").is_none()
+    assert find("USDX").is_none()
+    assert find("CNH").is_none()
+    let got = try { lookup("abc")?.code } catch { UnknownCurrency { code } => "unknown $code" }
+    assert got == "unknown abc"
+}
+
+test "funds and metals are included" {
+    let gold = lookup("xau")?
+    assert gold.kind == .Metal
+    assert gold.minor_units.is_none()
+    assert gold.numeric == "959"
+    let clf = lookup("CLF")?
+    assert clf.kind == .Fund
+    let got = try { minor_units("XAU")?.to_u64() } catch {
+        NoMinorUnits { .. } => 100,
+        UnknownCurrency { .. } => 200,
+    }
+    assert got == 100
+}
+
+test "numeric lookup pads with zeros" {
+    let lek = find_numeric("8") ?? find_numeric("000") ?? Currency { code: "", numeric: "", name: "", minor_units: .None, kind: .Special }
+    assert lek.code == "ALL"
+    assert (find_numeric("840") ?? lek).code == "USD"
+    assert find_numeric("1234").is_none()
+    assert find_numeric("").is_none()
+    assert find_numeric("001").is_none()
+}
+
+test "all lists every currency sorted and unique" {
+    let xs = all()
+    assert xs.len() == 177
+    for i in 1..xs.len() {
+        assert xs[i - 1].code < xs[i].code
+    }
+}

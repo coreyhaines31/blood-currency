@@ -1,0 +1,99 @@
+/// ISO 4217 currency lookup: codes, numeric codes, English names, and minor units.
+namespace currency
+
+/// What kind of code an entry is.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// A currency in circulation, such as USD or EUR.
+    Circulating
+    /// A fund or unit of account, such as CLF or USN.
+    Fund
+    /// A precious metal: XAU, XAG, XPD, XPT.
+    Metal
+    /// Another ISO code: bond-market units, SDR, XSU, XUA, XTS (testing) and XXX (no currency).
+    Special
+}
+
+/// One currency.
+pub struct Currency {
+    /// The upper-case alphabetic code, such as "USD".
+    pub code: str
+    /// The three-digit numeric code, with leading zeros, such as "840" or "008".
+    pub numeric: str
+    /// The English name, such as "US Dollar".
+    pub name: str
+    /// Decimal digits of the minor unit (2 for USD, 0 for JPY), or `.None` when the code
+    /// has no minor unit (gold, silver, SDR, XXX and the other codes ISO lists as "N.A.").
+    pub minor_units: Option<u8>
+    pub kind: Kind
+}
+
+/// No bundled currency has this code.
+@derive(Eq, Show)
+pub struct UnknownCurrency {
+    pub code: str
+}
+
+/// The currency has no minor unit, so it cannot be rounded to or counted in one.
+@derive(Eq, Show)
+pub struct NoMinorUnits {
+    pub code: str
+}
+
+/// The lower-case name of a kind: "circulating", "fund", "metal" or "special".
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Circulating => "circulating",
+        .Fund => "fund",
+        .Metal => "metal",
+        .Special => "special",
+    }
+}
+
+/// The currency with this alphabetic code, ignoring ASCII case, or `.None`.
+pub fn find(code: str) -> Option<Currency> {
+    if code.len() != 3 {
+        return .None
+    }
+    entry(std.text.ascii_upper_str(code))
+}
+
+/// The currency with this alphabetic code, ignoring ASCII case.
+pub fn lookup(code: str) -> Currency fails { UnknownCurrency } {
+    find(code) ?? fail UnknownCurrency { code: code.clone() }
+}
+
+/// The currency with this three-digit numeric code, such as "840"; "8" matches "008".
+pub fn find_numeric(numeric: str) -> Option<Currency> {
+    if numeric.is_empty() || numeric.len() > 3 {
+        return .None
+    }
+    let padded: str = ""
+    for _ in numeric.len()..3 {
+        padded.push("0")
+    }
+    padded.push(numeric)
+    for code in CODES {
+        if entry(code) is .Some(c) && c.numeric == padded {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+/// Every bundled currency, sorted by code.
+pub fn all() -> Vec<Currency> {
+    let out = Vec.with_capacity<Currency>(COUNT)
+    for code in CODES {
+        if entry(code) is .Some(c) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// The minor-unit digits for a code, such as 2 for "usd".
+pub fn minor_units(code: str) -> u8 fails { UnknownCurrency, NoMinorUnits } {
+    let c = lookup(code)?
+    c.minor_units ?? fail NoMinorUnits { code: c.code }
+}
